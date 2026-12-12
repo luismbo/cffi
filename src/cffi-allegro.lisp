@@ -195,6 +195,151 @@ WITH-POINTER-TO-VECTOR-DATA."
                                        :c ,ptr-form) ,val)))
       form))
 
+;;;# Arguments on the Stack on Apple arm64
+;;;
+;;; Apple's arm64 ABI departs from AAPCS64 in two ways.  Arguments that
+;;; don't fit in registers are packed on the stack at their natural size
+;;; and alignment, not in 8-byte slots.  And every variadic argument
+;;; goes on the stack, in an 8-byte slot of its own, whatever registers
+;;; are left.  Allegro CL 11.0 packs floats correctly, but gives each
+;;; integer an 8-byte slot -- when calling and in callbacks alike --
+;;; reads floats from 8-byte slots in callbacks, and has no notion of a
+;;; variadic call.  64-bit integers are the one kind of stack argument
+;;; where the two layouts agree, so CFFI lays out the stack itself, as
+;;; SBCL's backend does for variadic floats on Win64: it packs whatever
+;;; goes on the stack into 64-bit words, fills the integer registers left
+;;; free with zeros, and passes the words as :UNSIGNED-LONG-LONG, which
+;;; Allegro puts on the stack one after another.  Callbacks take the
+;;; words the same way and unpack them.  Calls and callbacks with
+;;; everything in registers are left alone.
+
+#+(and macosx arm64)
+(progn
+  (defun apple-arm64-arg-locations (types &optional (nfixed (length types)))
+    "Where the arm64 macOS ABI passes arguments of TYPES, the first NFIXED
+fixed and the rest variadic: for each, :REGISTER or its offset in the
+stack area.  The second value is the bytes of stack used, the third the
+number of general-purpose registers."
+    (let ((ngrn 0) (nsrn 0) (offset 0))
+      (flet ((stack (size)
+               (setf offset (* size (ceiling offset size)))
+               (prog1 offset (incf offset size))))
+        (values
+         (loop for type in types
+               for i from 0
+               collect (cond ((>= i nfixed) (stack 8))
+                             ((member type '(:float :double))
+                              (if (< nsrn 8)
+                                  (progn (incf nsrn) :register)
+                                  (stack (%foreign-type-size type))))
+                             ((< ngrn 8) (incf ngrn) :register)
+                             (t (stack (%foreign-type-size type)))))
+         offset
+         ngrn))))
+
+  (defun apple-arm64-arg-bits (type value size)
+    "The low SIZE bytes of VALUE, of TYPE, as an unsigned integer."
+    (case type
+      (:float
+       (multiple-value-bind (hi lo) (excl:single-float-to-shorts
+                                     (float value 1f0))
+         (logior (ash (ldb (byte 16 0) hi) 16) (ldb (byte 16 0) lo))))
+      (:double
+       (multiple-value-bind (s3 s2 s1 s0) (excl:double-float-to-shorts
+                                           (float value 1d0))
+         (logior (ash (ldb (byte 16 0) s3) 48) (ash (ldb (byte 16 0) s2) 32)
+                 (ash (ldb (byte 16 0) s1) 16) (ldb (byte 16 0) s0))))
+      (t
+       (unless (integerp value)
+         (error "Cannot pass ~S on the stack as a ~S." value type))
+       (ldb (byte (* 8 size) 0) value))))
+
+  (defun apple-arm64-bits-value (type bits)
+    "The inverse of APPLE-ARM64-ARG-BITS."
+    (case type
+      (:float
+       (excl:shorts-to-single-float (ldb (byte 16 16) bits)
+                                    (ldb (byte 16 0) bits)))
+      (:double
+       (excl:shorts-to-double-float (ldb (byte 16 48) bits)
+                                    (ldb (byte 16 32) bits)
+                                    (ldb (byte 16 16) bits)
+                                    (ldb (byte 16 0) bits)))
+      ((:char :short :int :long :long-long)
+       (let ((width (* 8 (%foreign-type-size type))))
+         (if (logbitp (1- width) bits)
+             (- bits (ash 1 width))
+             bits)))
+      (t bits)))
+
+  (defun apple-arm64-call-args (types args &optional (nfixed (length types)))
+    "If any of ARGS, of TYPES, go on the stack, return the types and
+argument forms to pass instead, and the bindings, in the order of ARGS,
+that they refer to.  The first NFIXED are fixed, the rest variadic."
+    (multiple-value-bind (locations stack-size ngrn)
+        (apple-arm64-arg-locations types nfixed)
+      (when (plusp stack-size)
+        (let ((temps (make-gensym-list (length args) "ARG"))
+              (words (make-array (ceiling stack-size 8) :initial-element '())))
+          (loop for type in types
+                for temp in temps
+                for location in locations
+                for i from 0
+                unless (eq location :register)
+                  do (push `(ash (apple-arm64-arg-bits
+                                  ',type ,temp
+                                  ,(if (>= i nfixed) 8 (%foreign-type-size type)))
+                                 ,(* 8 (mod location 8)))
+                           (aref words (floor location 8))))
+          (let ((padding (make-list (- 8 ngrn) :initial-element :unsigned-long-long))
+                (word-types (make-list (length words)
+                                       :initial-element :unsigned-long-long)))
+            (values
+             (append (loop for type in types
+                           for location in locations
+                           when (eq location :register) collect type)
+                     padding
+                     word-types)
+             (append (loop for temp in temps
+                           for location in locations
+                           when (eq location :register) collect temp)
+                     (make-list (length padding) :initial-element 0)
+                     (map 'list (lambda (parts)
+                                  (if parts `(logior ,@parts) 0))
+                          words))
+             (mapcar #'list temps args)))))))
+
+  (defun apple-arm64-callback-args (names types body)
+    "If any of the arguments NAMES, of TYPES, come on the stack, return
+the names and types to declare instead and BODY wrapped to unpack them."
+    (multiple-value-bind (locations stack-size ngrn)
+        (apple-arm64-arg-locations types)
+      (when (plusp stack-size)
+        (let ((padding (make-gensym-list (- 8 ngrn) "UNUSED"))
+              (words (make-gensym-list (ceiling stack-size 8) "WORD")))
+          (values
+           (append (loop for name in names
+                         for location in locations
+                         when (eq location :register) collect name)
+                   padding
+                   words)
+           (append (loop for type in types
+                         for location in locations
+                         when (eq location :register) collect type)
+                   (make-list (length padding) :initial-element :long)
+                   (make-list (length words) :initial-element :unsigned-long-long))
+           `(let ,(loop for name in names
+                        for type in types
+                        for location in locations
+                        unless (eq location :register)
+                          collect `(,name (apple-arm64-bits-value
+                                           ',type
+                                           (ldb (byte ,(* 8 (%foreign-type-size type))
+                                                      ,(* 8 (mod location 8)))
+                                                ,(nth (floor location 8) words)))))
+              (progn ,@padding nil)
+              ,body)))))))
+
 ;;;# Calling Foreign Functions
 
 (defun %foreign-type-size (type-keyword)
@@ -254,24 +399,46 @@ WITH-POINTER-TO-VECTOR-DATA."
                  nil ; arg-checking
                  ff::ep-flag-never-release))))
 
+(defun ff-funcall-form (entry-vec types fargs rettype)
+  "The call to FF_FUNCALL that calls ENTRY-VEC with FARGS of TYPES."
+  `(#+(version>= 11 0) system::ff_funcall
+    #-(version>= 11 0) system::ff-funcall
+    ,entry-vec
+    ;; arg types {'(:c-type lisp-type) argN}*
+    ,@(mapcan (lambda (type arg)
+                `(',(allegro-type-pair type) ,arg))
+              types fargs)
+    ;; return type '(:c-type lisp-type)
+    ',(allegro-type-pair rettype)))
+
+(defun foreign-funcall-form (entry-vec types fargs rettype
+                             &optional (nfixed (length types)))
+  "Like FF-FUNCALL-FORM, with the first NFIXED of FARGS fixed and the
+rest variadic, after rearranging them for the platform's ABI."
+  #+(and macosx arm64)
+  (multiple-value-bind (stack-types stack-args bindings)
+      (apple-arm64-call-args types fargs nfixed)
+    (when bindings
+      (return-from foreign-funcall-form
+        `(let ,bindings
+           ,(ff-funcall-form entry-vec stack-types stack-args rettype)))))
+  (assert (= nfixed (length types)) ()
+          "Variadic calls take no special treatment on this platform.")
+  (ff-funcall-form entry-vec types fargs rettype))
+
+(defun named-entry-vec-form (name)
+  `(load-time-value (excl::determine-foreign-address
+                     '(,name :language :c)
+                     #-(version>= 8 1) ff::ep-flag-never-release
+                     #+(version>= 8 1) ff::ep-flag-always-release
+                     nil ; method-index
+                     )))
+
 (defmacro %foreign-funcall (name args &key convention library)
   (declare (ignore convention library))
   (multiple-value-bind (types fargs rettype)
       (foreign-funcall-type-and-args args)
-    `(#+(version>= 11 0) system::ff_funcall
-      #-(version>= 11 0) system::ff-funcall
-      (load-time-value (excl::determine-foreign-address
-                        '(,name :language :c)
-                        #-(version>= 8 1) ff::ep-flag-never-release
-                        #+(version>= 8 1) ff::ep-flag-always-release
-                        nil ; method-index
-                        ))
-      ;; arg types {'(:c-type lisp-type) argN}*
-      ,@(mapcan (lambda (type arg)
-                  `(',(allegro-type-pair type) ,arg))
-                types fargs)
-      ;; return type '(:c-type lisp-type)
-      ',(allegro-type-pair rettype))))
+    (foreign-funcall-form (named-entry-vec-form name) types fargs rettype)))
 
 ;;; A direct call takes the return value straight out of the register
 ;;; the C function left it in, without narrowing it to the declared
@@ -291,7 +458,15 @@ WITH-POINTER-TO-VECTOR-DATA."
 (defun defcfun-helper-forms (name lisp-name rettype args types options)
   "Return 2 values for DEFCFUN. A prelude form and a caller form."
   (declare (ignore options))
-  (let ((ff-name (intern (format nil "%cffi-foreign-function/~A" lisp-name))))
+  (let ((ff-name (intern (format nil "%cffi-foreign-function/~A" lisp-name)))
+        (bindings '()))
+    #+(and macosx arm64)
+    (multiple-value-bind (stack-types stack-args stack-bindings)
+        (apple-arm64-call-args types args)
+      (when stack-bindings
+        (setf types stack-types
+              args stack-args
+              bindings stack-bindings)))
     (values
       `(ff:def-foreign-call (,ff-name ,name)
            ,(loop for type in types
@@ -303,25 +478,42 @@ WITH-POINTER-TO-VECTOR-DATA."
          #+(version>= 8 1) ,@'(:release-heap :when-ok
                                :release-heap-ignorable t)
          #+smp ,@'(:release-heap-implies-allow-gc t))
-      `(,ff-name ,@args))))
+      (if bindings
+          `(let ,bindings (,ff-name ,@args))
+          `(,ff-name ,@args)))))
 
 ;;; See doc/allegro-internals.txt for a clue about entry-vec.
+(defun pointer-entry-vec-form (ptr)
+  (with-unique-names (entry-vec)
+    `(let ((,entry-vec (excl::make-entry-vec-boa)))
+       (setf (aref ,entry-vec 1) ,ptr) ; set jump address
+       ,entry-vec)))
+
 (defmacro %foreign-funcall-pointer (ptr args &key convention)
   (declare (ignore convention))
   (multiple-value-bind (types fargs rettype)
       (foreign-funcall-type-and-args args)
-    (with-unique-names (entry-vec)
-      `(let ((,entry-vec (excl::make-entry-vec-boa)))
-         (setf (aref ,entry-vec 1) ,ptr) ; set jump address
-         (#+(version>= 11 0) system::ff_funcall
-          #-(version>= 11 0) system::ff-funcall
-          ,entry-vec
-          ;; arg types {'(:c-type lisp-type) argN}*
-          ,@(mapcan (lambda (type arg)
-                      `(',(allegro-type-pair type) ,arg))
-                    types fargs)
-          ;; return type '(:c-type lisp-type)
-          ',(allegro-type-pair rettype))))))
+    (foreign-funcall-form (pointer-entry-vec-form ptr) types fargs rettype)))
+
+;;; Elsewhere a variadic call is an ordinary one, which is what CFFI
+;;; falls back to when these are not defined.
+#+(and macosx arm64)
+(progn
+  (defmacro %foreign-funcall-varargs (name fixed-args varargs
+                                      &rest args &key convention library)
+    (declare (ignore convention library))
+    (multiple-value-bind (types fargs rettype)
+        (foreign-funcall-type-and-args (append fixed-args varargs))
+      (foreign-funcall-form (named-entry-vec-form name) types fargs rettype
+                            (floor (length fixed-args) 2))))
+
+  (defmacro %foreign-funcall-pointer-varargs (ptr fixed-args varargs
+                                              &rest args &key convention)
+    (declare (ignore convention))
+    (multiple-value-bind (types fargs rettype)
+        (foreign-funcall-type-and-args (append fixed-args varargs))
+      (foreign-funcall-form (pointer-entry-vec-form ptr) types fargs rettype
+                            (floor (length fixed-args) 2)))))
 
 ;;;# Callbacks
 
@@ -371,6 +563,13 @@ WITH-POINTER-TO-VECTOR-DATA."
                         &key convention)
   (declare (ignore rettype))
   (let ((cb-name (intern-callback name)))
+    #+(and macosx arm64)
+    (multiple-value-bind (stack-names stack-types stack-body)
+        (apple-arm64-callback-args arg-names arg-types body)
+      (when stack-body
+        (setf arg-names stack-names
+              arg-types stack-types
+              body stack-body)))
     `(progn
        (ff:defun-foreign-callable ,cb-name
            ,(mapcar (lambda (sym type) (list sym (convert-foreign-type type)))
